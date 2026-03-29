@@ -837,6 +837,156 @@ RelicSnapshot
 - 粗排/精排协作正常
 - 自适应退化正确
 
+### 7.8 出牌推荐升级方向 [后 MVP]
+
+以下为 MVP 稳定交付后，出牌推荐域投入产出比最高的升级方向。所有新增逻辑均须满足现有性能预算（单次全链路 < 20ms）；新增核心乘区需走 §7.3 的评审流程。
+
+#### 7.8.1 敌人意图感知与战术窗口
+
+**动机：** 当前设计只消费 `TotalExpectedIncomingDamage`，未利用意图的战术含义。敌人蓄力回合本应是安全输出窗口，大攻击前夕应切防御——这些信息在 `AbstractIntent` 中已可获取。
+
+**实现位置：** 合并入 `CombatAnalyzer.cs`（属于衍生分析层，不新增独立文件）。
+
+```csharp
+public enum TacticalWindow
+{
+    FreeOffense,      // 敌人蓄力/Buff中，可安全输出
+    MustDefend,       // 大伤害即将到来，必须防御
+    SetupTurn,        // 敌人在叠状态，应抢先处理
+    BurstOpportunity, // 敌人低血，斩杀窗口
+    Unknown
+}
+
+public record EnemyTacticalProfile
+{
+    public TacticalWindow Window { get; init; }
+    public float LethalThreshold { get; init; }    // 斩杀线（effectiveHp）
+}
+```
+
+> `EnemyTacticalProfile` 仅保留 `Window` 和 `LethalThreshold` 两个字段。`UrgencyScore`、`EstimatedSafeTurns`、`IsCharging`、`IsBuffing` 在下游无消费方，砍除。
+
+**核心逻辑：** 根据意图类型推断战术窗口，优先级为 `BurstOpportunity > MustDefend > FreeOffense > SetupTurn > Unknown`。
+
+**对评估器的影响：** 动态权重查表函数内联到 `ValueFunction.cs`（单查表函数不需独立文件）：
+
+| 窗口 | Survival | Offense | Kill | Status | Resource |
+|---|---|---|---|---|---|
+| FreeOffense | 0.3 | 1.2 | 1.3 | 0.8 | 0.7 |
+| MustDefend | 1.5 | 0.3 | 1.0 | 0.2 | 0.3 |
+| BurstOpportunity | 0.2 | 1.0 | 2.0 | 0.1 | 0.1 |
+| SetupTurn | 0.6 | 1.0 | 1.0 | 1.2 | 0.6 |
+
+**性能成本：** ~0.1ms（纯枚举判断 + 查表），完全在预算内。
+
+#### 7.8.2 Power 牌跨回合折现模型
+
+**动机：** Power 牌（如 Demon Form、Noxious Fumes）在本回合没有即时数值输出，但却是赢下长期战斗的关键。当前评估器无法正确衡量其价值。
+
+**实现位置：** 嵌入 `ActionSequenceEvaluator`，对 Power 类型的牌消费预标注的每回合增量价值。
+
+**方案：** 采用静态预标注 `future_value_per_turn` 替代运行时 `EstimateAttacksPerTurn()`。后者需要牌组频率分析，首期不具备条件。
+
+```csharp
+// Power 牌在知识库/Tag 层预标注 future_value_per_turn
+// 评估时直接查表折现，无需运行时推断每回合出牌次数
+float perTurnValue = card.GetTagFloat("future_value_per_turn");
+float discountFactor = 0.85f;
+int turns = Math.Clamp(estimatedRemainingTurns, 1, 8);
+float totalValue = 0f;
+for (int t = 1; t <= turns; t++)
+    totalValue += perTurnValue * MathF.Pow(discountFactor, t);
+```
+
+**关键约束：**
+
+- `estimatedRemainingTurns` 基于敌人总血量 / 预估每回合输出，clamp [1, 8]
+- 折现因子 0.85 保证短期价值仍有优势
+- `MustDefend` 窗口下 Power 价值被权重压制（依赖 7.8.1）
+- `future_value_per_turn` 作为事实标签维护，与事件/遗物的 Tag 架构一致
+
+**性能成本：** ~0.05ms（查表 + 简单循环）。
+
+#### 7.8.3 斩杀聚焦与目标优先级
+
+**动机：** 击杀一个敌人 = 永久移除一个伤害源，在尖塔中价值极高。当前设计有 KillPriority 但缺乏精确斩杀线计算。
+
+**实现位置：** 合并入 `CombatAnalyzer.cs`（斩杀线分析属于衍生分析层，复用 `EnemyTacticalProfile.LethalThreshold`，不新增独立文件）。
+
+```csharp
+public record KillLineResult
+{
+    public int TargetIndex { get; init; }
+    public bool IsKillable { get; init; }
+    public float OverkillWaste { get; init; }      // 过杀浪费
+    public float DamageNeeded { get; init; }        // 精确击杀需要的伤害
+    public float DamageAvailable { get; init; }     // 可用伤害（考虑 Str/Vuln）
+}
+```
+
+**评估器集成：** 候选序列如果能击杀一个敌人，获得额外 `KillBonus`；如果能全场清除，获得巨额加分。过杀浪费作为负向惩罚纳入评分。
+
+#### 7.8.4 防御精算：恰好防御 vs 过度防御
+
+**动机：** 尖塔高手的标志之一是"恰好防住"——不浪费牌在多余的格挡上。当前设计缺乏这个概念。
+
+**实现位置：** 内联到 `ValueFunction.cs`
+
+```csharp
+public float CalculateDefenseEfficiency(
+    float totalBlockGained, float expectedIncoming, TacticalWindow window)
+{
+    if (window == TacticalWindow.FreeOffense)
+        return -totalBlockGained * 0.3f;         // 安全回合叠甲 = 浪费
+    float surplus = totalBlockGained - expectedIncoming;
+    if (surplus < 0)  return surplus * 1.0f;      // 防御不足：线性惩罚
+    if (surplus <= 5)  return 0f;                  // 恰好防住（±5 容差）
+    return -(surplus - 5) * 0.15f;                 // 过度防御：递增惩罚
+}
+```
+
+依赖 7.8.1 的 `TacticalWindow` 判断当前窗口类型。
+
+#### 7.8.5 Combo 识别（Tag Bitmask 内联）
+
+**动机：** 某些牌组合有超线性收益（如易伤 + 重击、抽牌 + 0 费牌、力量 + 多段攻击）。
+
+**方案：** 不新增独立 `ComboDetector.cs`。改用 Tag bitmask 内联到粗排阶段：
+
+- 卡牌在 Tag 层预标注 `combo_role` 位（如 `AppliesVuln`、`HeavyHit`、`DrawEngine`、`ZeroCost`）
+- 粗排扫描手牌时用位与运算检测互补 combo pair
+- 命中时给 Beam Search 对应展开方向加优先级 boost
+
+**优势：** 与事件/遗物的 Tag 架构一致；无 LINQ / List 堆分配；O(n) 位运算，性能可忽略。
+
+> 原设计的 `ComboDetector.cs` 使用 LINQ + `List<ComboHint>` 在热路径分配堆内存，且与 Tag 方案功能重叠，已删除。
+
+#### 7.8.6 推迟方向
+
+**出牌顺序感知 — 全量前向模拟（推迟至 v7.3）**
+
+原 ForwardState 方案将 `EvaluationScratchpad` 升级为包含 `PerEnemyState[]`（每敌人 HP/Block/Vuln/Weak/Poison）的全量前向追踪器。实质为引擎复刻，与 §7.3 "核心乘区 ≤ 4，新增需显式评审"的约束直接矛盾，scope creep 风险极高。
+
+首期保持 `EvaluationScratchpad` 仅追踪 4 个乘区（Strength / Dexterity / Vulnerable / Weak）不变。序列内顺序收益（如"先 Bash 再 Heavy Strike"）已由现有乘区修正捕获。全量前向模拟留作 v7.3 升级方向，届时需配套完整的偏差度量框架。
+
+**自适应评估校准 — OutcomeTracker（推迟至扩展一期）**
+
+记录每回合推荐 vs 实际结果的偏差（预测承伤/输出/击杀 vs 实际值），为权重微调提供数据支撑。当前消费方式未定义（手动分析？自动回写？到 LLM？），过早实现无意义。移至扩展一期，与 P4 LLM 复盘同期设计消费链路后再落地。
+
+新文件（扩展一期）：`Scripts/AI/Calibration/OutcomeTracker.cs`
+
+#### 7.8.7 依赖关系与优先级
+
+```
+7.8.1 敌人意图感知 ←── 最高优先、无依赖、投入产出比最高
+  ├── 7.8.2 Power 折现 (依赖 TacticalWindow)
+  ├── 7.8.4 防御精算 (依赖 TacticalWindow)
+  └── 7.8.3 斩杀聚焦 (可独立，但与 7.8.1 配合效果最佳)
+7.8.5 Combo bitmask ←── 独立可做，依赖 Tag 层就绪
+```
+
+建议执行顺序：7.8.1 → 7.8.2 + 7.8.4（可并行） → 7.8.3 → 7.8.5
+
 ---
 
 ## 8. Phase 3: 游戏内浮层 UI [MVP]
@@ -943,6 +1093,7 @@ RelicSnapshot
 - 多层并存 Z-Index 正确
 - 栈异常自动恢复
 - 各域 Overlay 不自行控制生命周期
+- 中文文本正确渲染（所有 Overlay 使用 `OverlayFonts` 系统字体回退链）
 
 ---
 
@@ -1351,6 +1502,7 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 | `Scripts/AI/Recommendation/RuleBasedRecommender.cs` | P2 [MVP] |
 | `Scripts/AI/Recommendation/RecommendationManager.cs` | P2 [MVP] |
 | `Scripts/UI/OverlayManager.cs` | P3 [MVP] |
+| `Scripts/UI/OverlayFonts.cs` | P3 [MVP] |
 | `Scripts/UI/CombatOverlay.cs` | P3 [MVP] |
 | `Scripts/Config/AITTKConfig.cs` | P3 [MVP] |
 | `Scripts/AI/Review/LLMReviewClient.cs` | P4 |
@@ -1397,7 +1549,10 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 | `Scripts/AI/Relic/RelicValueEvaluator.cs` | P6 |
 | `Scripts/Data/RelicTags.json` | P6 |
 | `Scripts/UI/RelicOverlay.cs` | P6 |
+| `Scripts/AI/Calibration/OutcomeTracker.cs` | 扩展一期 |
 | `Scripts/Entry.cs` | P1-P6 |
+
+> §7.8 升级方向中的 TacticalWindow / KillLine 分析合并入 `CombatAnalyzer.cs`；ComboDetector 改为 Tag bitmask 内联粗排，无独立文件。
 
 
 ---
@@ -1428,6 +1583,10 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 | 20 | 药水上下文污染 | 拆分 Inventory/Tactical evaluators，战斗中禁止比较保留价值 |
 | 21 | 药水与出牌域抢活 | 仅消费 post-line threat metadata，最优出牌线已解威胁时不提示 |
 | 22 | 药水替换抖动 | 满槽拾取使用 max-delta + threshold，拒绝微小净增值替换 |
+| 23 | Power 折现过度膨胀 | `estimatedRemainingTurns` clamp [1,8]；折现因子 0.85；MustDefend 窗口权重压制 |
+| 24 | 全量前向模拟 scope creep | ForwardState 推迟至 v7.3；首期保持 EvaluationScratchpad <=4 乘区不变 |
+| 25 | 动态权重过拟合 | TacticalWindow 仅 5 档查表；不做连续参数调节；新窗口类型需评审 |
+| 26 | 校准消费链路缺失 | OutcomeTracker 推迟至扩展一期，与 P4 LLM 复盘同期设计消费方式后再落地 |
 
 ---
 
