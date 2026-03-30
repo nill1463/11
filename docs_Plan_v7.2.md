@@ -560,8 +560,9 @@ RunContext                           (含 SchemaVersion)
 |   |   +-- FloorsToNextBoss: int
 |   |   +-- IsEliteNext / IsBossNext: bool
 |   +-- MapState
-|       +-- VisiblePaths: MapPath[]
-|       +-- VisitedPoints: MapCoord[]
+|       +-- CurrentCoord: MapCoordInfo
+|       +-- AllPoints: MapPointInfo[]
+|       +-- VisitedPoints: MapCoordInfo[]
 |
 |-- [衍生分析 - DerivedAnalysis, 按需懒计算]
 |   +-- FunctionalProfile
@@ -578,11 +579,12 @@ RunContext                           (含 SchemaVersion)
 |   |   +-- NextBossDistance: int
 |   |   +-- KnownUpcomingEliteTypes: string[]
 |   |   +-- SurvivalGaps: SurvivalGapAnalysis
-|   |   |   +-- NeedMoreBlock: bool
-|   |   |   +-- NeedMoreSingleTargetDamage: bool
-|   |   |   +-- NeedMoreAoe: bool
-|   |   |   +-- NeedMoreScaling: bool
-|   |   |   +-- NeedBurstDamage: bool
+|   |   |   +-- BlockGap: float
+|   |   |   +-- SingleTargetDamageGap: float
+|   |   |   +-- AoeGap: float
+|   |   |   +-- ScalingGap: float
+|   |   |   +-- BurstDamageGap: float
+|   |   |   +-- NeedMoreBlock / NeedMoreSingleTargetDamage / ... : bool (由 Gap < 0 推导)
 |   |   +-- ThreatLevel: ThreatLevel (Low / Medium / High / Critical)
 |   +-- HistoricalPerformance?          (可选增强, 缺失不影响主链路)
 |       +-- AverageHpLossPerCombat: float
@@ -602,10 +604,23 @@ RunContext                           (含 SchemaVersion)
 
 ```
 RouteSnapshot
-+-- CurrentCoord: MapCoord
++-- CurrentCoord: MapCoordInfo
 +-- AvailableNextPoints: MapPointInfo[]
-+-- LookaheadPaths: MapPathInfo[]      (2-3 层前瞻)
-+-- RunContext (引用)
++-- LookaheadPaths: RoutePath[]        (从每个候选分支出发的 1-3 层 BFS 前瞻, 总数上限 50)
++-- RuntimeContext (引用, 不序列化)
+
+RoutePath
++-- Nodes: MapPointInfo[]              (长度 1-3)
++-- FirstStepCoord: MapCoordInfo
+
+RouteRecommendation
++-- NextPoint: MapPointInfo
++-- Score: float
++-- Rank: int
++-- Reasons: string[]
++-- Confidence: Confidence (High / Medium / Low)
++-- ScoreGapToNext: float
++-- BestPath: RoutePath
 
 CardRewardSnapshot
 +-- AvailableCards: CardInfo[]
@@ -1376,13 +1391,22 @@ HistoricalPerformance -> 填默认值 + 标记近似
 
 **ThreatWindowAnalyzer：**
 
-基于 MapState 和 RunProgress，分析近期威胁与生存缺口。
+基于 `MapState + RunProgress + FunctionalProfile + PlayerRunState`，分析近期威胁与生存缺口。
+
+当前首期策略：
+
+- `NextBossDistance = FloorsToNextBoss`
+- `NextEliteDistance` 通过 `MapState.AllPoints` 中 `PointType == "Elite"` 且 `Coord.Row > CurrentCoord.Row` 的最近节点求得
+- `SurvivalGapAnalysis` 采用量化 Gap：`BlockGap / AoeGap / SingleTargetDamageGap / ScalingGap / BurstDamageGap`
+- `ThreatLevel` 采用规则判定：`Critical -> High -> Medium -> Low`
+- `KnownUpcomingEliteTypes` 首期固定为空数组，保留字段供未来扩展
 
 > **设计原则：永远不要因为"流派匹配"而推荐一张不解决当前问题的牌。**
 
 新文件：
 
 - `Scripts/AI/CardReward/DeckFunctionalAnalyzer.cs`
+- `Scripts/AI/CardReward/ActThreatProfile.cs`
 - `Scripts/AI/CardReward/ThreatWindowAnalyzer.cs`
 
 ### 10.3 路线推荐工作项
@@ -1391,6 +1415,14 @@ HistoricalPerformance -> 填默认值 + 标记近似
 
 **触发时机：** 地图界面可交互且存在多个候选分支时（非动画播放中，非不可交互状态）。
 
+**当前首期采集策略：**
+
+- Collector 只在主线程访问游戏 runtime object
+- 以 `RunManager.RoomExited / RoomEntered / RunStarted` 驱动采集生命周期
+- 仅当地图界面打开且 `CurrentMapPoint.Children.Count > 1` 时产出 `RouteSnapshot`
+- 前瞻路径使用深度 3 的 BFS，从每个直接子节点展开，路径总数上限 50
+- 若只有 1 个子节点，则直接返回 `null`（无推荐必要）
+
 新文件：`Scripts/Collectors/RouteCollector.cs`
 
 **步骤 5.4: 路线快照**
@@ -1398,18 +1430,26 @@ HistoricalPerformance -> 填默认值 + 标记近似
 新文件：
 
 - `Scripts/Models/RouteSnapshot.cs`
-- `Scripts/Models/RouteAnalysis.cs`
+- `Scripts/Models/RouteRecommendation.cs`
 
 **步骤 5.5: 路线评估器**
 
 | 维度 | 说明 |
 |---|---|
-| 战斗风险 | 精英/Boss vs HP 和牌组 |
-| 资源收益 | 商店/宝箱/休息点 |
-| 成长价值 | 精英遗物奖励 |
-| 路径规划 | 2-3 层前瞻 |
-| HP 安全边际 | 是否允许冒险 |
-| Boss 准备度 | 是否需要休息/强化 |
+| 节点基础价值 | Monster / Elite / RestSite / Shop / Treasure / Event / Boss / Unknown |
+| 路径累计价值 | `Σ(NodeValue[i] × DistanceDecay[i])`, 衰减 = `[1.0, 0.7, 0.5]` |
+| Shop 额外加分 | 基础打击/防御牌占比 > 40% 时，商店可移除废牌 |
+| HP 安全边际修正 | 低血路径含 Elite 时整条路径 × 0.5 |
+| Boss 准备度修正 | Boss 临近且路径无 RestSite、血量不足时整条路径 × 0.7 |
+| 方向最终得分 | 以该方向为第一步的所有前瞻路径中最大 `PathValue` |
+
+**输出契约：** `IRouteRecommender.Recommend(RouteSnapshot, RunContext) -> RouteRecommendation[]`
+
+**置信度规则：**
+
+- Top-1 与 Top-2 分差 `> 0.3` -> `High`
+- 分差 `0.1 ~ 0.3` -> `Medium`
+- 分差 `< 0.1` -> `Low`
 
 新文件：
 
@@ -1417,6 +1457,15 @@ HistoricalPerformance -> 填默认值 + 标记近似
 - `Scripts/AI/Route/RouteRecommender.cs`
 
 **步骤 5.6: 路线 UI**
+
+**首期展示策略：**
+
+- 默认折叠，仅显示每个方向的排名、分数条和 1 条核心理由
+- Top-1 高亮显示
+- 展开后显示最优前瞻路径，如 `精英 -> 休息 -> 商店`
+- 低置信度时显示警示标记
+- 通过版本号变化驱动刷新，避免 UI 抖动
+- 面板仅保留最小交互区域，尽量不遮挡地图可点击节点
 
 新文件：`Scripts/UI/RouteOverlay.cs`
 
@@ -1429,6 +1478,11 @@ HistoricalPerformance -> 填默认值 + 标记近似
 - DeckFunctionalAnalyzer 输出功能性指标
 - ThreatWindowAnalyzer 识别生存缺口
 - 路线推荐 2-3 层前瞻正常
+- 低血量（约 25%）时，`RestSite > Monster`
+- 高金币（约 300）时，`Shop > Monster`
+- 路径含 `Elite` 且 HP < 40% 时，整条路径得分被显著折价
+- 只有 1 个子节点时，`RouteCollector.TryCollect` 返回 `null`
+- BFS 路径数达到 50 时停止，不超出上限
 
 ---
 
@@ -1580,6 +1634,8 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 - 低血量优先休息点
 - 有金币时商店价值高
 - Boss 前避免连续精英
+- 只有 1 个候选分支时不产出 RouteSnapshot
+- BFS 前瞻路径数到 50 时截断
 
 **选卡域 [扩展一期]：**
 - 牌组过厚推荐跳过
@@ -1676,12 +1732,14 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 | `Scripts/Models/DeckComposition.cs` | P5 |
 | `Scripts/Models/FunctionalProfile.cs` | P5 |
 | `Scripts/Models/SurvivalGapAnalysis.cs` | P5 |
+| `Scripts/Models/ThreatWindow.cs` | P5 |
 | `Scripts/Collectors/RunContextCollector.cs` | P5 |
 | `Scripts/AI/CardReward/DeckFunctionalAnalyzer.cs` | P5 |
+| `Scripts/AI/CardReward/ActThreatProfile.cs` | P5 |
 | `Scripts/AI/CardReward/ThreatWindowAnalyzer.cs` | P5 |
 | `Scripts/Collectors/RouteCollector.cs` | P5 |
 | `Scripts/Models/RouteSnapshot.cs` | P5 |
-| `Scripts/Models/RouteAnalysis.cs` | P5 |
+| `Scripts/Models/RouteRecommendation.cs` | P5 |
 | `Scripts/AI/Route/IRouteRecommender.cs` | P5 |
 | `Scripts/AI/Route/RouteRecommender.cs` | P5 |
 | `Scripts/UI/RouteOverlay.cs` | P5 |
