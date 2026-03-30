@@ -171,6 +171,40 @@
 - `RewardType` enum: `None`, `Card`, `Gold`, `Potion`, `Relic`, `RemoveCard`, `SpecialCard`
 - `RewardsSet`: `Rewards` (`List<Reward>`), `Player`, `Room`
 
+**非战斗命令 API（MegaCrit.Sts2.Core.Commands 命名空间）**
+
+- `CardCmd` / `CardPileCmd`：卡牌获得/移除/升级/变形/附魔
+- `PotionCmd`：药水获得/使用/丢弃
+- `RelicCmd`：遗物获得
+- `PlayerCmd`：金币操作、能量操作、药水槽数量变更
+- `CreatureCmd`：生命值操作
+- `MapCmd`：Boss 遭遇设置
+
+**RunManager 事件**
+
+- `RunManager.Instance` 事件：`RunStarted`, `RoomEntered`, `RoomExited`, `ActEntered`
+
+**Hook 钩子系统（供 Mod 监听游戏状态变化）**
+
+| Hook | 触发时机 | 用途 |
+|---|---|---|
+| `Hook.ShouldAddToDeck(runState, card)` | 卡牌即将加入牌组 | 选卡跟踪 |
+| `Hook.BeforeCardRemoved(runState, card)` | 卡牌移除前 | 牌组变更跟踪 |
+| `Hook.ShouldGainGold(runState, ..., amount, player)` | 即将获得金币 | 金币跟踪 |
+| `Hook.AfterGoldGained(runState, player)` | 获得金币后 | RunContext 更新 |
+| `Hook.ShouldProcurePotion(runState, ..., potion, player)` | 药水拾取前 | 药水推荐触发 |
+| `Hook.AfterPotionProcured(runState, ..., potion)` | 药水获得后 | 药水库存更新 |
+| `Hook.BeforePotionUsed(runState, ..., potion, target)` | 药水使用前 | 药水跟踪 |
+| `Hook.AfterPotionUsed(runState, ..., potion, target)` | 药水使用后 | 药水库存更新 |
+| `Hook.AfterPotionDiscarded(runState, ..., potion)` | 药水丢弃后 | 药水库存更新 |
+| `Hook.BeforeRoomEntered(runState, room)` | 进入房间前 | 战前药水推荐 |
+| `Hook.AfterRoomEntered(runState, room)` | 进入房间后 | 事件/商店触发 |
+| `Hook.AfterActEntered(runState)` | 进入新幕后 | 地图重建 |
+
+**MapPointHistoryEntry 自动记录**
+
+- `CardsGained` / `CardsRemoved` / `UpgradedCards` / `CardsTransformed`
+
 ### 2.5 游戏版本兼容性策略
 
 《杀戮尖塔2》处于 Early Access 阶段，API 随版本更新可能发生不兼容变化。
@@ -195,6 +229,10 @@
 | `EventModel.CurrentOptions` 可访问 | 反射检查属性 | 事件 |
 | `RewardsSet.Rewards` 可访问 | 反射检查属性 | 选卡 |
 | `Player.Deck` 可访问 | 反射检查属性 | 选卡/遗物/RunContext |
+| `Hook.ShouldProcurePotion` 可注册 | 反射检查 Hook 注册可用性 | 药水 |
+| `RunManager.RoomEntered` 可订阅 | 反射检查事件存在性 | 路线/事件/RunContext |
+| `Hook.AfterRoomEntered` 可注册 | 反射检查 Hook 注册可用性 | 事件/遗物 |
+| `Player.GoldChanged` 可订阅 | 反射检查事件存在性 | RunContext |
 
 **按域降级：** 若某个域的 API 检查失败，仅禁用该域的推荐，其他域正常工作。
 
@@ -428,6 +466,18 @@ UI 线程在 `_Process` 方法的**第一行**必须将全局引用捕获为局�
 
 - **Raw Snapshot**：忠实记录当前原始状态，不混入策略判断
 - **Derived Analysis**：从 Raw Snapshot 中计算推荐所需的衍生特征
+
+### 步骤 5.1.1: 非战斗事件 API 探测
+
+在实现增量更新前，需先确认以下事件是否可订阅：
+- Player.Deck 变更事件（卡牌获得/移除/升级）
+- Player.Relics 变更事件（遗物获得）
+- Player.Potions 变更事件（药水获得/使用/丢弃）
+- Player.Gold 变更事件
+- IRunState 地图推进事件
+
+若不可订阅 → 退化方案：每次非战斗场景切换时执行全量 Hydration
+（性能可接受：全量 Hydration 预估 <5ms，场景切换频率极低）
 
 ### 5.2 Snapshot 版本化
 
@@ -1107,10 +1157,10 @@ public float CalculateDefenseEfficiency(
 
 **LLM 负责：**
 
-- 回合结束后战术点评
+- 回合结束后战术点评（含玩家实际出牌 vs AI 推荐对比）
 - 战斗结束后总结
 - 自然语言解释
-- 非战斗域异步辅助分析
+- 非战斗域异步辅助分析（事件 / 选卡 / 遗物）
 - 未收录事件效果推断
 
 **LLM 不负责：**
@@ -1136,32 +1186,118 @@ public float CalculateDefenseEfficiency(
 
 **步骤 4.1: LLM 复盘客户端**
 
-新文件：`Scripts/AI/Review/LLMReviewClient.cs`
+新文件：`Scripts/AI/Review/LLMReviewClient.cs` — 共享 Ollama HTTP 客户端（GenerateAsync / IsAvailableAsync / ExtractJsonPayload）。
 
-**步骤 4.2: Prompt 工程**
+**步骤 4.2: Prompt 分层工程**
 
-| 模型 | 参数量 | 中文 | 场景 |
+Prompt 采用四层结构，由 `LLMPromptBuilder` 统一编排：
+
+```
+LLMPromptBuilder
+├── SystemPrompt           (全局角色定义 + 输出格式约束 + 反面约束)
+├── CombatReviewPrompt     (回合复盘: ContextSerializer 压缩 + 实际出牌 + AI 推荐)
+├── BattleSummaryPrompt    (战斗总结: 回合数 + HP 变化 + 胜负)
+├── EventAdvisorPrompt     (事件辅助: 事件描述 + 选项 + RunContext 摘要)
+├── CardRewardPrompt       (选卡辅助: 候选牌 + 牌组现状 + 威胁窗口)
+└── ContextSerializer      (将 Snapshot/RunContext 压缩为 Token 高效的文本)
+```
+
+每个 Prompt 模板包含：
+
+| 要素 | 说明 |
+|---|---|
+| 角色定义 | "你是杀戮尖塔2的战术顾问" — 全局 SystemPrompt |
+| 输出格式 | 强制 JSON schema（verdict / reasoning / confidence） |
+| 上下文压缩 | ContextSerializer → 精简人类可读摘要 |
+| 反面约束 | "不要推荐自动执行"、"不要编造不存在的卡牌效果" |
+| Few-shot 示例 | 1 个标准回答范例（提升小模型输出稳定性） |
+
+新文件：
+- `Scripts/AI/Review/LLMPromptBuilder.cs` — Prompt 编排 + TokenBudget 常量
+- `Scripts/AI/Review/ContextSerializer.cs` — Snapshot/RunContext → 精简文本
+
+**步骤 4.3: 结构化输出契约 + 容错解析**
+
+所有 LLM 输出强制 JSON 格式（Ollama `format: "json"`），C# 侧三级容错：
+
+1. 直接 `JsonSerializer.Deserialize`
+2. 正则提取 JSON 块 `{...}`
+3. 全部失败 → 返回 null，降级为纯规则推荐
+
+新文件：
+- `Scripts/AI/Review/LLMResponseSchema.cs` — 各场景响应 DTO（TurnReviewResponse / CombatSummaryResponse / EventAdvisorResponse / CardRewardResponse）
+- `Scripts/AI/Review/LLMResponseParser.cs` — `TryParse<T>()` 容错解析 + `NormalizeConfidence()` 归一化
+
+**步骤 4.4: Token 预算（按场景分配）**
+
+| 场景 | 核心输入 | 输入预算 | 输出预算 |
 |---|---|---|---|
-| Qwen2.5-7B | 7B | 优秀 | 首选 |
-| Llama3-8B | 8B | 一般 | 备选 |
-| Phi-3-mini | 3.8B | 较弱 | 低配 |
+| 回合复盘 | CombatSnapshot 精简 + 实际出牌 + AI 推荐 | 600 tok | 200 tok |
+| 战斗总结 | 回合数 + HP + 敌人 | 500 tok | 300 tok |
+| 事件辅助 | 事件描述 + 选项 + RunContext | 250 tok | 150 tok |
+| 选卡辅助 | 候选牌 + 牌组摘要 + 威胁窗口 | 350 tok | 200 tok |
+| 遗物辅助（后续） | 遗物描述 + 牌组标签 | 200 tok | 150 tok |
 
-新文件：`Scripts/AI/Review/LLMPromptBuilder.cs`
+ContextSerializer 负责将完整 Snapshot 压缩为人类可读摘要（非完整 JSON 序列化），确保不超预算。
 
-**步骤 4.3: 非战斗域 LLM 辅助**
+**步骤 4.5: 请求去重与结果缓存**
 
-新文件：`Scripts/AI/Review/LLMDomainAdvisor.cs`
+新文件：`Scripts/AI/Review/LLMRequestCache.cs` — 基于 prompt SHA256 Hash 去重，LRU 缓存（容量 20 条），避免玩家反复开关界面时重复调用。
 
-**步骤 4.4: 复盘展示**
+**步骤 4.6: 域适配层**
 
-新文件：`Scripts/AI/Review/TacticalReviewService.cs`
+新文件：
+- `Scripts/AI/Review/ILLMDomainAdapter.cs` — 域适配接口（DomainName / MaxInputTokens / MaxOutputTokens / ShouldRequest / BuildPrompt / ParseResponse）
+- `Scripts/AI/Review/LLMDomainAdapters.cs` — EventLLMAdapter / CardRewardLLMAdapter 具体实现
+
+`ShouldRequest()` 方法：如果规则引擎已给出 High confidence 推荐，可跳过 LLM 调用，节省计算资源。
+
+**步骤 4.7: 玩家实际出牌采集**
+
+新文件：
+- `Scripts/Models/TurnPlayedSequence.cs` — PlayedCardRecord / TurnPlayedSequence 模型
+- `Scripts/Collectors/PlayedCardTracker.cs` — Harmony Patch `Hook.AfterCardPlayed`，每张牌打出后记录
+
+CombatCollector 在 OnTurnStarted / OnTurnEnded / OnCombatEnded 中调用 PlayedCardTracker 生命周期钩子，回合结束时快照化供 TacticalReviewService 对比分析。
+
+**步骤 4.8: 复盘编排服务**
+
+文件：`Scripts/AI/Review/TacticalReviewService.cs` — 集成 LLMReviewClient + LLMPromptBuilder + LLMRequestCache + LLMResponseParser。Fire-and-forget 异步调用，结果通过 volatile + Interlocked revision 暴露给 UI。
+
+**步骤 4.9: 非战斗域 LLM 辅助**
+
+文件：`Scripts/AI/Review/LLMDomainAdvisor.cs` — 事件域专用 Ollama 异步辅助入口（已实现 IEventLlmAdvisor）。
+
+**推荐模型表：**
+
+| 模型 | 参数量 | 中文 | 推荐场景 | 最低 VRAM |
+|---|---|---|---|---|
+| Qwen3-8B | 8B | 优秀 | 首选（复盘 + 全域辅助） | ~6GB |
+| Qwen2.5-7B | 7B | 优秀 | 稳定备选 | ~5GB |
+| Qwen3-4B | 4B | 良好 | 低配（仅事件/遗物辅助） | ~3GB |
+| Phi-3-mini | 3.8B | 较弱 | 最低配（英文为主） | ~3GB |
+
+> 注：Llama3 系列中文能力弱，不推荐。Qwen3 支持 thinking mode，复盘场景可启用（代价是更慢）。
 
 ### 9.4 验证标准
 
-- LLM 异步返回
-- 失败不影响规则推荐
-- Prompt 输入 < 800 Token
-- Ollama 不可用时降级
+**工程验证：**
+
+- LLM 异步返回，不阻塞游戏线程
+- 失败不影响规则推荐（三级降级：缓存 → 重试 → null → 纯规则）
+- Token 预算按场景表执行（ContextSerializer 保证）
+- Ollama 不可用时自动降级
+- LLMRequestCache 避免重复请求（相同 prompt hash 命中缓存）
+
+**LLM 输出质量验证：**
+
+| 验证项 | 标准 | 方法 |
+|---|---|---|
+| 输出格式合规率 | > 95% 返回可解析 JSON | 自动化测试 |
+| 事件推荐与规则一致率 | 已收录事件 > 80% 一致 | 对比测试 |
+| 幻觉率 | < 5% 提及不存在的卡牌/效果 | 人工抽检 |
+| 推荐可解释性 | reasoning 字段非空且相关 | 人工抽检 |
+| 响应时间 P95 | < 3s（8B 模型） | 性能测试 |
 
 ---
 
@@ -1175,7 +1311,20 @@ public float CalculateDefenseEfficiency(
 
 **步骤 5.1: RunContext 数据采集与 Hydration**
 
-**增量更新（Event-driven）：** 订阅游戏事件，增量更新。
+**增量更新（Event-driven）：** 基于 Hook 系统精准订阅游戏状态变化事件：
+
+| Hook / 事件 | 更新的字段 | 清除衍生缓存 |
+|---|---|---|
+| `CombatManager.CombatWon` | 全量 Hydrate（战后多变化同时发生） | 全部 |
+| `CombatManager.CombatEnded` | `PlayerRunState.CurrentHp` | 无 |
+| `RunManager.RoomEntered` | `RunProgress`（楼层/Act） | 无 |
+| `RunManager.ActEntered` | `RunProgress` + `MapState`（全量重建） | 全部 |
+| `RunManager.RunStarted` | 全量 Hydrate | 全部 |
+| `Player.GoldChanged` | `PlayerRunState.Gold` | 无 |
+| `Hook.AfterPotionProcured/Used/Discarded` | `PotionInventory` | 无 |
+| 卡牌加入/移除牌组 | `DeckComposition`（Version++） | `FunctionalProfile` + `ThreatWindow` |
+
+**Hook 订阅失败降级：** 若某个 Hook 不可用（API 变更），退化为该域的场景切换全量更新，不影响其他 Hook。
 
 **全量重建（Hydration）：**
 
@@ -1332,7 +1481,13 @@ EventEffects.json 仅存事实（如 "Heal 5"、"MaxHpDown 5"），不含评估�
 
 ### 11.3 药水推荐
 
-**触发时机：** 拾取弹窗出现时 / 战斗前准备阶段 / 战斗中关键节点（如即将死亡）。
+**触发时机（基于 Hook 精确触发）：**
+
+| 子场景 | 触发 Hook / 事件 | 说明 |
+|---|---|---|
+| 拾取弹窗 | `Hook.ShouldProcurePotion` | 药水即将被拾取时自动触发推荐 |
+| 战斗前准备 | `Hook.BeforeRoomEntered` + room 类型为 Monster/Elite/Boss | 进入战斗房间前评估是否使用 Buff 类药水 |
+| 战斗中关键节点 | 出牌域 post-line threat 元数据 | `IsLethalAfterBestLine` 为 true 时触发保命药水推荐 |
 
 **工程约束：**
 
@@ -1393,8 +1548,8 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 1. **若有可识别的客观效果** -> 展示客观描述 + 低置信推荐
 2. **若存在保守模板规则**（如"获得遗物通常为正收益"）-> 输出低置信模板建议
 3. **若启用本地 LLM 且可用** -> 异步提供补充分析，标注"AI 推测"
+3.5. **若事件选项执行后通过 Hook 监听到了状态变化**（如 HP/金币/卡牌变动）-> 展示观察到的实际效果 + 低置信建议，标注"基于观察推测"
 4. **否则** -> 明确标注"暂无可靠建议，请自行判断"
-
 > **原则：系统宁可说"不知道"，也不在数据不足时"装懂"给出高置信推荐。**
 
 ### 11.6 验证标准
@@ -1507,8 +1662,16 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 | `Scripts/Config/AITTKConfig.cs` | P3 [MVP] |
 | `Scripts/AI/Review/LLMReviewClient.cs` | P4 |
 | `Scripts/AI/Review/LLMPromptBuilder.cs` | P4 |
+| `Scripts/AI/Review/LLMResponseSchema.cs` | P4 |
+| `Scripts/AI/Review/LLMResponseParser.cs` | P4 |
+| `Scripts/AI/Review/ContextSerializer.cs` | P4 |
+| `Scripts/AI/Review/LLMRequestCache.cs` | P4 |
+| `Scripts/AI/Review/ILLMDomainAdapter.cs` | P4 |
+| `Scripts/AI/Review/LLMDomainAdapters.cs` | P4 |
 | `Scripts/AI/Review/TacticalReviewService.cs` | P4 |
 | `Scripts/AI/Review/LLMDomainAdvisor.cs` | P4 |
+| `Scripts/Models/TurnPlayedSequence.cs` | P4 |
+| `Scripts/Collectors/PlayedCardTracker.cs` | P4 |
 | `Scripts/Models/RunContext.cs` | P5 |
 | `Scripts/Models/DeckComposition.cs` | P5 |
 | `Scripts/Models/FunctionalProfile.cs` | P5 |
@@ -1551,6 +1714,7 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 | `Scripts/UI/RelicOverlay.cs` | P6 |
 | `Scripts/AI/Calibration/OutcomeTracker.cs` | 扩展一期 |
 | `Scripts/Entry.cs` | P1-P6 |
+| `Scripts/AI/Event/EventEffectLog.cs` | P6 |
 
 > §7.8 升级方向中的 TacticalWindow / KillLine 分析合并入 `CombatAnalyzer.cs`；ComboDetector 改为 Tag bitmask 内联粗排，无独立文件。
 
@@ -1587,6 +1751,8 @@ RelicTags.json 仅存功能标签（如 `["OnAttackPlayed", "GrantsStrength"]`�
 | 24 | 全量前向模拟 scope creep | ForwardState 推迟至 v7.3；首期保持 EvaluationScratchpad <=4 乘区不变 |
 | 25 | 动态权重过拟合 | TacticalWindow 仅 5 档查表；不做连续参数调节；新窗口类型需评审 |
 | 26 | 校准消费链路缺失 | OutcomeTracker 推迟至扩展一期，与 P4 LLM 复盘同期设计消费方式后再落地 |
+| 23 | Hook API 变更 | 每个 Hook 独立 try-catch 订阅；失败则该域退化为全量更新 |
+| 24 | 增量更新中间状态 | CombatWon 后全量 Hydrate；其他 Hook 单项重算 |
 
 ---
 
